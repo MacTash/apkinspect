@@ -99,9 +99,8 @@ BUILTIN_PROFILES = (
         blind_compatible=False,
     ),
     AdapterProfile(
-        'xor-gzip', 'xor_gzip', 'manual',
-        description='requires a sample-specific XOR key',
-        blind_compatible=False,
+        'xor-gzip', 'xor_gzip', 'key-scan',
+        description='XOR/gzip payload with a key found in APK strings',
     ),
     AdapterProfile(
         'midctr', 'midctr', 'manual',

@@ -1,99 +1,148 @@
 #!/usr/bin/env python3
-"""Split-array AES-key extractor from dexdump disassembly.
-
-Targets the protector pattern where a key-builder method constructs two
-byte arrays from scattered immediate constants (const/16 + aput-byte) and
-returns array1[i] ^ array2[i]. Per-build keys are the norm - re-run per sample.
-"""
+"""Find split-array XOR key candidates in static dexdump disassembly."""
+import json
 import re
-from typing import List, Optional, cast
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from .common import ToolError, read_file, write_file
 
+CLASS = re.compile(r"Class descriptor\s*:\s*'([^']+)'")
+METHOD = re.compile(r"^\s*name\s*:\s*'([^']+)'", re.MULTILINE)
+CONST = re.compile(r'\bconst(?:/16|/4|/high16)? v(\d+), #int (-?\d+)')
+PUT = re.compile(r'\baput-byte v(\d+), v(\d+), v(\d+)')
+MOVE = re.compile(r'\bmove(?:/from16|/16)? v(\d+), v(\d+)')
+
+
+def decode_dump(raw: bytes) -> str:
+    if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+        encoding = 'utf-16'
+    elif raw and raw.count(b'\x00') > len(raw) // 4:
+        encoding = 'utf-16le' if raw[1::2].count(0) > raw[::2].count(0) else 'utf-16be'
+    else:
+        encoding = 'utf-8-sig'
+    try:
+        return raw.decode(encoding)
+    except UnicodeDecodeError:
+        raise ToolError('dexdump file is not valid UTF-8 or UTF-16')
+
+
+def methods(text: str) -> Iterator[Tuple[str, str, str]]:
+    classes = list(CLASS.finditer(text))
+    for index, cls in enumerate(classes):
+        end = classes[index + 1].start() if index + 1 < len(classes) else len(text)
+        segment = text[cls.end():end]
+        names = list(METHOD.finditer(segment))
+        for position, name in enumerate(names):
+            stop = names[position + 1].start() if position + 1 < len(names) else len(segment)
+            body = segment[name.end():stop].split('catches', 1)[0]
+            yield cls.group(1), name.group(1), body
+
+
+def extract_key(body: str, size: Optional[int] = None) -> bytes:
+    registers: Dict[int, int] = {}
+    arrays: Dict[int, Dict[int, int]] = {}
+    for line in body.splitlines():
+        match = CONST.search(line)
+        if match:
+            # Preserve full indices; only aput-byte truncates stored values.
+            registers[int(match.group(1))] = int(match.group(2))
+            continue
+        match = MOVE.search(line)
+        if match:
+            target, source = map(int, match.groups())
+            if source in registers:
+                registers[target] = registers[source]
+            else:
+                registers.pop(target, None)
+            continue
+        match = PUT.search(line)
+        if match:
+            value_reg, array_reg, index_reg = map(int, match.groups())
+            if value_reg not in registers or index_reg not in registers:
+                raise ToolError('splitkey could not resolve a register value')
+            index = registers[index_reg]
+            if not 0 <= index < (size if size is not None else 32):
+                raise ToolError('splitkey index out of range: %d' % index)
+            arrays.setdefault(array_reg, {})[index] = registers[value_reg] & 0xFF
+            continue
+        # Stop at control flow: initialized halves can be XORed without
+        # interpreting the subsequent loop, but incomplete halves must fail.
+        if re.search(r'\b(?:if-\S+|goto(?:/\d+)?|packed-switch|sparse-switch)\s', line):
+            break
+        written = re.search(r'\b(?:move-result\S*|aget\S*|sget\S*|iget\S*|new-\S+|'
+                            r'array-length|const-\S+|(?:add|sub|mul|div|rem|and|or|xor|shl|shr|ushr)-\S+)'
+                            r'\s+v(\d+)', line)
+        if written:
+            register = int(written.group(1))
+            registers.pop(register, None)
+            if 'new-array' in line:
+                arrays.pop(register, None)
+    if len(arrays) != 2:
+        raise ToolError('splitkey requires exactly two initialized byte arrays')
+    first, second = arrays.values()
+    length = len(first) if size is None else size
+    if size is None and length not in (16, 24, 32):
+        raise ToolError('splitkey did not find an AES-sized candidate')
+    expected = set(range(length))
+    if set(first) != expected or set(second) != expected:
+        raise ToolError('splitkey did not find a complete key')
+    return bytes(first[index] ^ second[index] for index in range(length))
+
+
+def find_keys(text: str, cls: Optional[str] = None, method: Optional[str] = None,
+              size: Optional[int] = None) -> List[dict]:
+    if size is not None and not 1 <= size <= 4096:
+        raise ToolError('size must be between 1 and 4096')
+    candidates = []
+    last_error = None
+    matched = False
+    for descriptor, name, body in methods(text):
+        if cls is not None and cls not in descriptor:
+            continue
+        if method is not None and method != name:
+            continue
+        matched = True
+        try:
+            key = extract_key(body, size)
+        except ToolError as error:
+            last_error = error
+            continue
+        candidates.append({'class': descriptor, 'method': name, 'hex': key.hex(),
+                           'length': len(key), 'status': 'candidate'})
+    if not candidates:
+        if matched and cls is not None and method is not None and last_error is not None:
+            raise last_error
+        raise ToolError('no complete split-array keys found matching the class/method filters')
+    return candidates
+
 
 def register(sub):
-    p = sub.add_parser('splitkey',
-                       help='extract split-array AES keys from dexdump output')
-    p.add_argument('dump', help='dexdump -d output file')
-    p.add_argument('--class', dest='cls', required=True,
-                   help='class descriptor substring, e.g. MainActivity')
-    p.add_argument('--method', required=True, help='key-builder method name')
-    p.add_argument('--size', type=int, default=32, help='key length in bytes')
-    p.add_argument('-o', '--output', help='write raw key bytes here')
-    p.set_defaults(func=run)
+    parser = sub.add_parser('splitkey', help='find split-array key candidates in dexdump output')
+    parser.add_argument('dump', help='dexdump -d output file (UTF-8 or UTF-16)')
+    parser.add_argument('--class', dest='cls', help='optional class descriptor substring')
+    parser.add_argument('--method', help='optional key-builder method name')
+    parser.add_argument('--size', type=int, help='key length (default: detect 16, 24 or 32 bytes)')
+    parser.add_argument('--json', action='store_true', dest='as_json')
+    parser.add_argument('-o', '--output', help='write the single matching key')
+    parser.add_argument('--format', choices=('raw', 'hex'), default='raw',
+                        help='output file format (default: raw; hex works with --key-file)')
+    parser.set_defaults(func=run)
 
 
 def run(args) -> int:
-    if args.size < 1:
-        raise ToolError('size must be positive')
-    try:
-        raw = read_file(args.dump, 'dexdump file')
-    except UnicodeDecodeError:
-        raise ToolError('dexdump file is not valid UTF-8')
-    # dexdump.exe on Windows writes UTF-16LE (BOM + ~50% NUL bytes)
-    if raw.startswith(b'\xff\xfe') or raw.count(b'\x00') > len(raw) // 4:
-        text = raw.decode('utf-16', errors='ignore')
-    else:
-        text = raw.decode('utf-8', errors='ignore')
-    # dexdump wraps 'Class descriptor  : ' and its value across lines
-    text = re.sub(r'Class descriptor\s*:\s*\n', 'Class descriptor  : ', text)
-    lines = text.splitlines()
-    try:
-        start = next(i for i, line in enumerate(lines)
-                     if 'Class descriptor' in line and args.cls in line)
-    except StopIteration:
-        raise ToolError("class '%s' not found in dump" % args.cls)
-    try:
-        end = next(i for i in range(start + 10, len(lines))
-                   if 'Class descriptor' in lines[i])
-    except StopIteration:
-        end = len(lines)
-    seg = lines[start:end]
-    try:
-        d0 = next(i for i, line in enumerate(seg)
-                  if line.strip() == "name          : '%s'" % args.method)
-    except StopIteration:
-        raise ToolError("method '%s' not found in class '%s'"
-                        % (args.method, args.cls))
-    j = d0
-    while j < len(seg) and 'catches' not in seg[j]:
-        j += 1
-    body = seg[d0:j]
-
-    a1: List[Optional[int]] = [None] * args.size
-    a2: List[Optional[int]] = [None] * args.size
-    cur = {}
-    for line in body:
-        match = re.search(r'const/(?:16|4) v(\d+), #int (-?\d+)', line)
-        if match:
-            cur[int(match.group(1))] = int(match.group(2)) & 0xFF
-            continue
-        match = re.search(r'aput-byte v(\d+), v(\d+), v(\d+)', line)
-        if match:
-            value_reg, array_reg, index_reg = (int(match.group(i)) for i in (1, 2, 3))
-            if value_reg not in cur or index_reg not in cur:
-                raise ToolError('splitkey could not resolve a register value')
-            index = cur[index_reg]
-            if not 0 <= index < args.size:
-                raise ToolError('splitkey index out of range: %d' % index)
-            value = cur[value_reg]
-            if array_reg == 1:
-                a1[index] = value
-            elif array_reg == 2:
-                a2[index] = value
-    a1_bytes = bytearray(args.size)
-    a2_bytes = bytearray(args.size)
-    for position, entry in enumerate(a1):
-        if entry is None:
-            raise ToolError('splitkey did not find a complete key')
-        a1_bytes[position] = cast(int, entry)
-    for position, entry in enumerate(a2):
-        if entry is None:
-            raise ToolError('splitkey did not find a complete key')
-        a2_bytes[position] = cast(int, entry)
-    key = bytes(x ^ y for x, y in zip(a1_bytes, a2_bytes))
-    print('AES key: %s' % key.hex())
+    candidates = find_keys(decode_dump(read_file(args.dump, 'dexdump file')),
+                           args.cls, args.method, args.size)
     if args.output:
-        write_file(args.output, key)
-        print('written to %s' % args.output)
+        if len(candidates) != 1:
+            raise ToolError('multiple key candidates; narrow --class/--method before writing a key')
+        value = candidates[0]['hex']
+        write_file(args.output, (value + '\n').encode('ascii')
+                   if args.format == 'hex' else bytes.fromhex(value))
+    if args.as_json:
+        print(json.dumps(candidates, indent=2, sort_keys=True))
+    else:
+        for item in candidates:
+            print('%s -> %s: key candidate %s' % (item['class'], item['method'], item['hex']))
+        if args.output:
+            print('written to %s' % args.output)
     return 0

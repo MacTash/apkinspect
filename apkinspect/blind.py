@@ -10,10 +10,12 @@ import stat
 import struct
 import tempfile
 import zipfile
+import zlib
 from collections import deque
+from types import ModuleType
 from typing import Any, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
-from . import axml, cloak, dpt, fogky, lcg, shard, signed, spk, staged, upd
+from . import axml, cloak, dpt, fogky, keys, lcg, shard, signed, spk, staged, upd, xor_gzip
 from .common import ToolError, read_file, write_file
 from .profiles import AdapterProfile, BUILTIN_PROFILES, profile_by_name
 from .ui import UI
@@ -24,6 +26,7 @@ MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 MAX_ENTRIES = 50000
 MAX_RATIO = 500
 MAX_PARTS = 64
+MAX_ARTIFACTS = 256
 MAX_REPORTED_ERROR = 240
 _ATTEMPT_TOKEN = '__APKINSPECT_ATTEMPT_DIR__'
 
@@ -112,7 +115,8 @@ def _read_member(path: str, name: str) -> bytes:
     try:
         with zipfile.ZipFile(path) as archive:
             return archive.read(name)
-    except (KeyError, OSError, RuntimeError, EOFError, zipfile.BadZipFile) as error:
+    except (KeyError, OSError, RuntimeError, EOFError, zipfile.BadZipFile,
+            zlib.error, NotImplementedError) as error:
         raise ToolError('could not read archive member: %s' % error)
 
 
@@ -149,7 +153,8 @@ def is_final_apk(path: str) -> bool:
                     return False
             bad = archive.testzip()
             return bad is None
-    except (OSError, RuntimeError, EOFError, zipfile.BadZipFile, KeyError, ToolError):
+    except (OSError, RuntimeError, EOFError, zipfile.BadZipFile, KeyError, ToolError,
+            zlib.error, NotImplementedError):
         return False
 
 
@@ -192,14 +197,15 @@ def _collect_files(root: str, limit: int = 128) -> List[str]:
     return sorted(result)
 
 
-def _nested_apks(path: str, artifact_root: str, index: int) -> List[str]:
+def _nested_apks(path: str, artifact_root: str, index: int,
+                 limit: int = MAX_PARTS) -> List[str]:
     try:
         infos = _archive_info(path)
     except ToolError:
         return []
     candidates = sorted(name for name in infos if name.lower().endswith('.apk'))
     output = []
-    for offset, name in enumerate(candidates[:MAX_PARTS]):
+    for offset, name in enumerate(candidates[:min(limit, MAX_PARTS)]):
         try:
             data = _read_member(path, name)
             target = os.path.join(artifact_root, 'nested-%04d-%02d.apk'
@@ -235,12 +241,15 @@ def _invoke(module: Any, argv: Sequence[str]) -> Tuple[int, str]:
 class BlindRunner:
     def __init__(self, input_path: str, outdir: str, max_depth: int,
                  max_attempts: int, max_assets: int,
-                 requested_profiles: Optional[Sequence[str]] = None):
+                 requested_profiles: Optional[Sequence[str]] = None,
+                 max_keys: int = keys.DEFAULT_MAX_KEYS, find_keys: bool = True):
         self.input_path = os.path.abspath(input_path)
         self.outdir = os.path.abspath(outdir)
         self.max_depth = max_depth
         self.max_attempts = max_attempts
         self.max_assets = max_assets
+        self.max_keys = max_keys
+        self.find_keys = find_keys
         self.requested_profiles = set(requested_profiles) if requested_profiles else None
         self.queue: Deque[Tuple[str, int]] = deque()
         self.queued: Set[str] = set()
@@ -253,7 +262,9 @@ class BlindRunner:
         os.makedirs(os.path.join(self.outdir, 'artifacts'), exist_ok=True)
 
     def _queue(self, path: str, depth: int) -> bool:
-        if not _regular_file(path) or os.path.getsize(path) > MAX_ENTRY_BYTES:
+        if len(self.queued) >= MAX_ARTIFACTS:
+            return False
+        if depth > self.max_depth or not _regular_file(path) or os.path.getsize(path) > MAX_INPUT_BYTES:
             return False
         digest = _file_digest(path)
         if digest in self.queued:
@@ -263,9 +274,12 @@ class BlindRunner:
         return True
 
     def _queue_nested(self, path: str, depth: int) -> None:
+        if depth >= self.max_depth or len(self.queued) >= MAX_ARTIFACTS:
+            return
         self.artifact_count += 1
         nested = _nested_apks(
-            path, os.path.join(self.outdir, 'artifacts'), self.artifact_count)
+            path, os.path.join(self.outdir, 'artifacts'), self.artifact_count,
+            MAX_ARTIFACTS - len(self.queued))
         for candidate in nested:
             self._queue(candidate, depth + 1)
 
@@ -281,6 +295,8 @@ class BlindRunner:
         try:
             data = _read_member(path, 'assets/packed/meta.json')
             metadata = json.loads(data.decode('utf-8'))
+            if not isinstance(metadata, dict):
+                return False
             files = metadata.get('files')
             return (isinstance(metadata, dict) and isinstance(files, list)
                     and 1 <= len(files) <= MAX_PARTS
@@ -301,9 +317,8 @@ class BlindRunner:
         if self.attempt_count >= self.max_attempts:
             return False
         self.attempt_count += 1
-        attempt_dir = os.path.join(self.outdir, 'attempts', 'attempt-%04d'
-                                   % self.attempt_count)
-        os.makedirs(attempt_dir, exist_ok=True)
+        attempt_dir = tempfile.mkdtemp(prefix='attempt-%04d-' % self.attempt_count,
+                                       dir=os.path.join(self.outdir, 'attempts'))
         scoped_argv = [
             argument.replace(_ATTEMPT_TOKEN, attempt_dir)
             if isinstance(argument, str) else argument
@@ -323,7 +338,6 @@ class BlindRunner:
                 self._finish(output)
                 return True
             if _regular_file(output) and zipfile.is_zipfile(output):
-                self._queue_nested(output, depth)
                 if depth < self.max_depth:
                     self._queue(output, depth + 1)
         return False
@@ -343,9 +357,52 @@ class BlindRunner:
         write_file(target, read_file(source, 'final APK'))
         self.final_path = target
 
+    def _try_discovered_keys(self, path: str, depth: int, digest: str,
+                             infos: Dict[str, zipfile.ZipInfo]) -> bool:
+        if not self.find_keys or self.attempt_count >= self.max_attempts:
+            return False
+        if not any(self._profile_enabled(name) for name in ('upd', 'shard', 'xor-gzip')):
+            return False
+        candidates = keys.scan_keys(path, self.max_keys)
+        module: ModuleType
+        assets = _candidate_assets(infos, self.max_assets)
+        if self._profile_enabled('upd') and 'assets/update.enc' in infos:
+            assets = list(dict.fromkeys(['assets/update.enc'] + assets))
+        with zipfile.ZipFile(path) as archive:
+            for asset in assets:
+                try:
+                    with archive.open(asset) as stream:
+                        prefix = stream.read(4)
+                except (OSError, RuntimeError, EOFError, zipfile.BadZipFile,
+                        zlib.error, NotImplementedError):
+                    continue
+                for candidate in candidates:
+                    if self.attempt_count >= self.max_attempts:
+                        return False
+                    header = keys.xor_bytes(prefix, candidate.value)
+                    argv = []
+                    if header in (b'PK\x03\x04', b'PK\x05\x06'):
+                        if asset == 'assets/update.enc' and self._profile_enabled('upd'):
+                            name, module = 'upd', upd
+                            argv = [name, path, '--key-hex', candidate.value.hex()]
+                        elif self._profile_enabled('shard'):
+                            name, module = 'shard', shard
+                            argv = [name, path, asset, '--key-hex', candidate.value.hex()]
+                    elif header[:3] == b'\x1f\x8b\x08' and self._profile_enabled('xor-gzip'):
+                        name, module = 'xor-gzip', xor_gzip
+                        argv = [name, path, asset, '--key', candidate.value.hex(), '--expect', 'auto']
+                    if argv and self._try(
+                            name, module, depth, digest, asset,
+                            argv + ['-o', self._attempt_output('discovered.payload')],
+                            variant=hashlib.sha256(candidate.value).hexdigest()):
+                        return True
+        return False
+
     def _try_adapters(self, path: str, depth: int, digest: str,
                       infos: Dict[str, zipfile.ZipInfo]) -> None:
         self._queue_nested(path, depth)
+        if self.attempt_count >= self.max_attempts:
+            return
         names = set(infos)
         if (self._profile_enabled('axml-trim')
                 and 'AndroidManifest.xml' in names
@@ -388,12 +445,14 @@ class BlindRunner:
         binary_assets = sorted(
             (name for name in names if name.startswith('assets/') and name.endswith('.bin')),
             key=lambda name: (-infos[name].file_size, name))
-        if (self._profile_enabled('spk')
-                and binary_assets
+        for binary_asset in binary_assets[:self.max_assets]:
+            if (self._profile_enabled('spk')
                 and self._try_variants(
-                    profile_by_name('spk'), spk, depth, digest, binary_assets[0],
+                    profile_by_name('spk'), spk, depth, digest, binary_asset,
                     lambda key: ['spk', path, '-o', self._attempt_output('spk.body'),
-                                 '--asset', binary_assets[0], '--key', key])):
+                                 '--asset', binary_asset, '--key', key])):
+                return
+        if self._try_discovered_keys(path, depth, digest, infos):
             return
         for asset in _candidate_assets(infos, self.max_assets):
             if (self._profile_enabled('fogky')
@@ -456,13 +515,14 @@ class BlindRunner:
                 if digest in self.processed:
                     continue
                 self.processed.add(digest)
+                if is_final_apk(path):
+                    self._finish(path)
+                    break
                 try:
                     infos = _archive_info(path)
                 except ToolError:
                     continue
                 self._try_adapters(path, depth, digest, infos)
-                if self.attempt_count >= self.max_attempts and self.queue:
-                    self.queue.clear()
         if self.final_path is None:
             print('blind: no structurally complete APK found')
             return 1
@@ -484,6 +544,10 @@ def register(sub):
                         help='maximum command attempts (default: 64)')
     parser.add_argument('--max-assets', type=_nonnegative, default=16,
                         help='maximum ranked assets per decryptor (default: 16)')
+    parser.add_argument('--max-keys', type=keys.key_limit, default=keys.DEFAULT_MAX_KEYS,
+                        help='maximum APK string key candidates (default: 256)')
+    parser.add_argument('--no-key-scan', action='store_true',
+                        help='use only built-in keys, without scanning APK strings')
     profile_choices = tuple(profile.name for profile in BUILTIN_PROFILES
                             if profile.blind_compatible)
     parser.add_argument('--profile', action='append', choices=profile_choices,
@@ -495,5 +559,7 @@ def register(sub):
 def run(args) -> int:
     runner = BlindRunner(args.apk, args.outdir, args.max_depth,
                          args.max_attempts, args.max_assets,
-                         getattr(args, 'profiles', None))
+                         getattr(args, 'profiles', None),
+                         getattr(args, 'max_keys', keys.DEFAULT_MAX_KEYS),
+                         not getattr(args, 'no_key_scan', False))
     return runner.run()

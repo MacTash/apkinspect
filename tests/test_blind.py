@@ -151,6 +151,12 @@ class BlindTests(unittest.TestCase):
         self.assertEqual(normalize_argv(['--blind', 'sample.apk']),
                          ['blind', 'sample.apk'])
 
+    def test_blind_alias_does_not_rewrite_command_arguments(self):
+        args = ['upd', 'sample.apk', '-o', '--blind']
+        self.assertEqual(normalize_argv(args), args)
+        self.assertEqual(normalize_argv(['--progress', 'never', '--blind', 'sample.apk']),
+                         ['--progress', 'never', 'blind', 'sample.apk'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -7,6 +7,7 @@ new sharded sample before deeper RE.
 """
 
 from .common import ToolError, read_asset, report_plain, verify_zip, write_file
+from .keys import add_xor_options, decrypt_xor
 
 DEFAULT_KEY = b'oB1xhjKSLwPMX7FUGjsahD0gWzD0W3v7UWOtiPtw'
 
@@ -16,8 +17,7 @@ def register(sub):
     p.add_argument('apk', help='carrier APK')
     p.add_argument('asset', help='asset path inside the APK')
     p.add_argument('-o', '--output', required=True)
-    p.add_argument('--key', default=None,
-                   help='key text (default: builder halves password)')
+    add_xor_options(p)
     p.add_argument('--offset', type=int, default=0,
                    help='cumulative stream offset for multi-shard chains')
     p.add_argument('--no-verify', action='store_true')
@@ -25,13 +25,10 @@ def register(sub):
 
 
 def run(args) -> int:
-    key = args.key.encode() if args.key else DEFAULT_KEY
-    if not key:
-        raise ToolError('key must not be empty')
     if args.offset < 0:
         raise ToolError('offset must not be negative')
     data = read_asset(args.apk, args.asset)
-    pt = bytes(b ^ key[(i + args.offset) % len(key)] for i, b in enumerate(data))
+    pt = decrypt_xor(args, data, DEFAULT_KEY, args.offset)
     if not args.no_verify:
         try:
             n = verify_zip(pt)

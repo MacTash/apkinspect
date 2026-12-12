@@ -9,9 +9,10 @@ from .common import ToolError
 from .ui import UI
 from . import axml, blind, cloak, dpt, elforacle, fogky, kfqoq, lcg, midctr
 from . import oracle, profiles, shard, signed, spk, splitkey, staged, upd, vbfk, xor_gzip
+from . import identify, keys
 
 MODULES = (axml, blind, cloak, dpt, elforacle, fogky, kfqoq, lcg, midctr, oracle,
-           profiles, shard, signed, spk, splitkey, staged, upd, vbfk, xor_gzip)
+           profiles, shard, signed, spk, splitkey, staged, upd, vbfk, xor_gzip, identify, keys)
 
 
 def add_ui_options(parser, suppress: bool = False) -> None:
@@ -28,9 +29,17 @@ def add_ui_options(parser, suppress: bool = False) -> None:
 
 def normalize_argv(argv=None):
     values = list(sys.argv[1:] if argv is None else argv)
+    skip_value = False
     for index, value in enumerate(values):
+        if skip_value:
+            skip_value = False
+            continue
         if value == '--blind':
             values[index] = 'blind'
+            break
+        if value == '--progress':
+            skip_value = True
+        elif value == '--' or not value.startswith('-'):
             break
     return values
 
