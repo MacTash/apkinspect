@@ -7,6 +7,7 @@ samples - try it first on any new update.enc carrier before deeper RE.
 """
 
 from .common import ToolError, read_asset, report_plain, verify_zip, write_file
+from .keys import add_xor_options, decrypt_xor
 
 DEFAULT_KEY = b'PayloadSecure2026_ProtectionKey'
 
@@ -15,18 +16,15 @@ def register(sub):
     p = sub.add_parser('upd', help='XOR-decrypt update.enc payloads')
     p.add_argument('apk', help='carrier APK')
     p.add_argument('-o', '--output', required=True)
-    p.add_argument('--key', default=None, help='key text (default: builder key)')
+    add_xor_options(p)
     p.add_argument('--asset', default='assets/update.enc')
     p.add_argument('--no-verify', action='store_true')
     p.set_defaults(func=run)
 
 
 def run(args) -> int:
-    key = args.key.encode() if args.key else DEFAULT_KEY
-    if not key:
-        raise ToolError('key must not be empty')
     data = read_asset(args.apk, args.asset)
-    pt = bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
+    pt = decrypt_xor(args, data, DEFAULT_KEY)
     if not args.no_verify:
         try:
             n = verify_zip(pt)

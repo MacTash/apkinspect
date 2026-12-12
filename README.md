@@ -167,6 +167,8 @@ Direct archive asset reads are capped at 256 MiB per member before decompression
 |---|---|
 | `blind` | Try compatible static unpackers and follow payloads to a final APK |
 | `profiles` | List built-in adapter metadata for discovery and automation |
+| `identify` | Report likely packer families and the archive evidence for them |
+| `keys` | Find bounded, unverified key candidates in APK strings |
 | `lcg` | Decrypt an LCG stream-cipher `.dat` blob |
 | `upd` | Decrypt an `update.enc` repeating-XOR carrier |
 | `shard` | Decrypt a repeating-XOR staged asset |
@@ -190,7 +192,8 @@ Direct archive asset reads are capped at 256 MiB per member before decompression
 ### `blind`
 
 Runs a bounded, static discovery pipeline over an APK. It sweeps the
-repository's known family keys/passwords across compatible transforms, follows
+repository's known family keys/passwords across compatible transforms, scans
+APK strings for additional XOR keys, follows
 valid ZIP/APK artifacts recursively, and stops when it finds a structurally
 complete APK. It never runs, installs, or emulates the sample.
 
@@ -207,6 +210,8 @@ apkinspect --blind APK -o blind-output
 | `--max-attempts` | `64` | Maximum command attempts |
 | `--max-assets` | `16` | Maximum ranked assets tried per decryptor |
 | `--profile` | all compatible profiles | Limit discovery to one profile; repeat for multiple profiles |
+| `--max-keys` | `256` | Maximum string key candidates per APK (1–4096) |
+| `--no-key-scan` | off | Use built-in keys without scanning APK strings |
 
 The pipeline first checks whether the input is already complete. It then tries
 manifest repair and the known family adapters such as `upd`, `staged`, `signed`,
@@ -225,10 +230,41 @@ result is written to `<outdir>/final.apk`. The command does not generate a
 report file; it reports only the final APK path or that no complete APK was
 found.
 
-Commands requiring sample-specific keys or offsets (`aes-gcm-hkdf`,
-`chunked-aes-gzip`, `xor-gzip`, and `midctr`) are reported as skipped rather
-than brute-forced. `blind` returns `0` when it finds a final APK and `1` when
-the bounded search finds none.
+Discovered keys are tried against `upd`, `shard`, and `xor-gzip` payloads.
+Header checks avoid unnecessary attempts, but success still requires payload
+validation. Manual-only commands (`aes-gcm-hkdf`, `chunked-aes-gzip`, and
+`midctr`) remain outside automatic discovery. `blind` returns `0` when it
+finds a final APK and `1` when the bounded search finds none. It queues at most
+256 unique archives and checks queued APKs even after the decryption attempt
+budget is exhausted. Existing output directories may be reused; each adapter
+attempt uses a fresh directory.
+
+### `identify` and `keys`
+
+Inspect an APK before selecting a decryptor:
+
+```text
+apkinspect identify sample.apk --json
+apkinspect keys sample.apk --json
+apkinspect keys sample.apk --show-values --max-keys 512
+```
+
+`identify` reports archive completeness, nested APK names, and family-specific
+asset names. Family matches are evidence-based candidates, not confirmed
+identifications. A normal manifest or `.bin` extension alone does not identify
+a packer.
+
+`keys` scans native libraries, DEX files, resources, and text configuration
+members for ASCII and UTF-16LE strings, including hex and Base64 encodings.
+Candidate keys are 8–128 bytes long; explicitly named configuration values
+are considered before other strings within the same member.
+Each candidate includes its member name, byte offset, encoding, length, and
+SHA-256 fingerprint. Values are shown only with `--show-values`. These are
+unverified strings; they may include ordinary identifiers or unrelated data.
+The scan reads at most 128 eligible members, 16 MiB per member, and 64 MiB
+total, and considers at most 4096 strings per encoding per member. Oversized,
+encrypted, or unreadable members are skipped. Computed or dynamically obtained
+keys require further analysis; no sample code is executed.
 
 ### `profiles`
 
@@ -283,11 +319,15 @@ apkinspect upd APK -o OUTPUT [options]
 | `-o, --output` | required | Decrypted output path |
 | `--asset` | `assets/update.enc` | Asset path inside the APK |
 | `--key` | family default | Literal UTF-8 repeating-XOR key |
+| `--key-hex` | none | Explicit binary key encoded as hex |
+| `--key-file` | none | File containing key hex |
+| `--auto-key` | off | Try the family key and APK string candidates; require a valid ZIP |
+| `--max-keys` | `256` | Maximum candidates when using `--auto-key` |
 | `--no-verify` | off | Allow output that is not a valid ZIP |
 
-The key is text, not hex. Pass a sample-specific key with `--key` when the
-carrier does not use the family default. Output is verified as a ZIP unless
-verification is disabled.
+Choose one of `--key`, `--key-hex`, `--key-file`, or `--auto-key`.
+`--key` takes text; the hex options also support non-text keys. Automatic key
+selection requires ZIP verification and cannot be combined with `--no-verify`.
 
 ### `shard`
 
@@ -306,6 +346,10 @@ apkinspect shard APK ASSET -o OUTPUT [options]
 | `--key` | family default | Literal UTF-8 repeating-XOR key |
 | `--offset` | `0` | Initial stream offset |
 | `--no-verify` | off | Allow output that is not a valid ZIP |
+
+The same `--key-hex`, `--key-file`, `--auto-key`, and `--max-keys` options as
+`upd` are available. Automatic key selection respects `--offset` and requires
+ZIP verification.
 
 The byte at position `i` is XORed with `key[(i + offset) % len(key)]`. Use
 the same key and an increasing offset when reconstructing a multi-shard
@@ -430,26 +474,34 @@ Reconstructs a key assembled from separate `const` and `aput-byte` writes in
 `dexdump -d` output.
 
 ```text
-apkinspect splitkey DEXDUMP_DUMP --class SUBSTRING --method METHOD [options]
+apkinspect splitkey DEXDUMP_DUMP [--class SUBSTRING] [--method METHOD] [options]
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `DEXDUMP_DUMP` | required | Text output from Android SDK `dexdump -d` |
-| `--class` | required | Class descriptor substring |
-| `--method` | required | Key-builder method name |
-| `--size` | `32` | Key length in bytes |
-| `-o, --output` | none | Optional raw key file |
+| `--class` | all classes | Class descriptor substring filter |
+| `--method` | all methods | Exact method name filter |
+| `--size` | detect | Detect 16, 24, or 32 bytes; set an explicit size if needed |
+| `--json` | off | Report candidate keys and their class/method origins as JSON |
+| `-o, --output` | none | Write a key only when exactly one candidate matches |
+| `--format` | `raw` | Output file format: `raw` or `hex` |
 
-The command always prints the recovered key as hex. Supplying `-o` also
-writes the raw key bytes. Generate the input separately, for example:
+The command prints candidate keys as hex and supports UTF-8 and UTF-16 dumps
+in either byte order. Array registers are inferred from writes. Incomplete
+arrays and unresolved register values are rejected; analysis stops at control
+flow. Generate the input separately, for example:
 
 ```bash
 dexdump -d classes.dex > classes.dump.txt
 apkinspect splitkey classes.dump.txt --class MainActivity --method keyBuilder -o key.bin
+apkinspect splitkey classes.dump.txt --json
+apkinspect splitkey classes.dump.txt --method keyBuilder --format hex -o key.hex
 ```
 
-This is a focused text parser, not general Dalvik data-flow analysis.
+Use `--format hex` to produce a file compatible with decryptors' `--key-file`
+options. Candidates still need verification against a payload. This is a
+focused text parser, not general Dalvik data-flow analysis.
 
 ### `elforacle`
 
